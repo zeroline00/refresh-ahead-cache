@@ -27,7 +27,15 @@ import io.github.zeroline00.refreshahead.annotation.ZSetCacheable;
 import io.github.zeroline00.refreshahead.core.RefreshAheadTemplate;
 import io.github.zeroline00.refreshahead.core.Scored;
 
-/** Serves {@code @HashCacheable} and its siblings: a whole-structure read with the method as the loader. */
+/**
+ * Serves {@code @HashCacheable}, {@code @ListCacheable}, {@code @SetCacheable} and
+ * {@code @ZSetCacheable}: reads the whole structure, using the annotated method as the
+ * loader. The element type comes from the method's declared return type.
+ *
+ *
+ * @author zeroline00
+ * @since 0.1.0
+ */
 public final class StructureCacheInterceptor implements MethodInterceptor {
 
     /** The annotations this interceptor handles. */
@@ -40,10 +48,26 @@ public final class StructureCacheInterceptor implements MethodInterceptor {
 
     private final SpelExpressionParser parser = new SpelExpressionParser();
 
+    /**
+     * Creates the interceptor.
+     *
+     * @param template supplies the template on first use, so that creating the advisor does
+     * not instantiate the template early
+     */
     public StructureCacheInterceptor(Supplier<RefreshAheadTemplate> template) {
         this.template = template;
     }
 
+    /**
+     * Returns the cached structure for this call, invoking the method only when it has to be
+     * loaded.
+     *
+     * @param invocation the annotated method invocation
+     * @return the structure in the shape the method declares
+     * @throws IllegalStateException if the return type does not fit the annotation
+     * @throws IllegalArgumentException if the key expression evaluates to {@code null}
+     * @throws Throwable whatever the method throws
+     */
     @Override
     public Object invoke(MethodInvocation invocation) throws Throwable {
         Method method = AopUtils.getMostSpecificMethod(invocation.getMethod(), invocation.getThis().getClass());

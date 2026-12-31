@@ -12,7 +12,24 @@ import org.slf4j.LoggerFactory;
 import io.github.zeroline00.refreshahead.aop.MethodReplay;
 import io.github.zeroline00.refreshahead.core.RefreshAheadExecutor;
 
-/** Who loads, who waits and who refreshes. The same for every kind of value. */
+/**
+ * Internal: decides who loads, who waits and who refreshes. The same for every kind of
+ * value.
+ *
+ * <table border="1">
+ * <caption>What a caller does, by the state of the entry</caption>
+ * <tr><th>State</th><th>Action</th></tr>
+ * <tr><td>fresh, or old but locked by someone else</td><td>return the value</td></tr>
+ * <tr><td>old, lock taken</td><td>return the value, reload in the background</td></tr>
+ * <tr><td>missing, lock taken</td><td>load and store</td></tr>
+ * <tr><td>missing, locked by someone else</td><td>poll; after the wait timeout, load
+ * without storing</td></tr>
+ * </table>
+ *
+ *
+ * @author zeroline00
+ * @since 0.1.0
+ */
 public final class RefreshEngine {
 
     private static final Logger log = LoggerFactory.getLogger(RefreshEngine.class);
@@ -27,22 +44,51 @@ public final class RefreshEngine {
      */
     public interface Entry<L, R> {
 
+        /**
+         * Returns the name of the cache.
+         * @return the cache name
+         */
         String cacheName();
 
+        /**
+         * Returns the Redis key.
+         * @return the serialized key
+         */
         byte[] key();
 
-        /** Reads the value, taking the lock if it is missing or due for refresh. */
+        /**
+         * Reads the value, taking the lock if it is missing or due for refresh.
+         * @param token identifies the lock if it is taken
+         * @return the state of the entry and the stored value
+         */
         RedisScripts.Read read(String token);
 
-        /** Turns the value of a read into the caller's answer. */
+        /**
+         * Turns the value of a read into the caller's answer.
+         * @param stored what {@link #read} returned
+         * @return the answer
+         */
         R decode(Object stored);
 
-        /** Stores the loaded value if the token still holds the lock. */
+        /**
+         * Stores the loaded value if the token still holds the lock.
+         * @param token the lock token
+         * @param loaded the loaded value
+         * @return the answer
+         */
         R store(String token, L loaded);
 
-        /** The answer for a caller that loaded without the lock. */
+        /**
+         * The answer for a caller that loaded without the lock.
+         * @param loaded the loaded value
+         * @return the answer
+         */
         R unstored(L loaded);
 
+        /**
+         * Releases the lock if the token holds it.
+         * @param token the lock token
+         */
         void release(String token);
     }
 
@@ -52,6 +98,13 @@ public final class RefreshEngine {
 
     private final long waitNanos;
 
+    /**
+     * Creates the engine of one cache.
+     *
+     * @param executor runs background refreshes
+     * @param replay repeats cached method calls
+     * @param waitNanos how long to wait for someone else's load
+     */
     public RefreshEngine(RefreshAheadExecutor executor, MethodReplay replay, long waitNanos) {
         this.executor = executor;
         this.replay = replay;
@@ -59,7 +112,19 @@ public final class RefreshEngine {
     }
 
     /**
-     * @param origin where the loader came from, which decides whether a refresh can repeat the method call
+     * Returns the caller's answer for an entry, loading or refreshing it as needed.
+     *
+     * <p>If the loader fails on the calling thread, the lock is released at once. If a
+     * background refresh fails, the failure is logged and the lock is left until its lease
+     * ends, so that a failing storage is not called again immediately.
+     *
+     * @param entry the entry
+     * @param loader loads the value
+     * @param origin where the loader came from, which decides whether a refresh can repeat the
+     * method call
+     * @param <L> what the loader returns
+     * @param <R> what the caller gets
+     * @return the answer
      */
     public <L, R> R get(Entry<L, R> entry, Supplier<L> loader, Object origin) {
         String replayed = replay.claim(entry.cacheName(), entry.key());

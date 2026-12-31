@@ -20,8 +20,31 @@ import io.github.zeroline00.refreshahead.support.RedisScripts;
 import io.github.zeroline00.refreshahead.support.RefreshEngine;
 
 /**
- * A {@link RedisCache} whose values are reloaded before they expire. A value older than refresh-after is
- * still served, and whoever takes the lock first reloads it. Redis deletes it at expire-after.
+ * A {@link RedisCache} whose values are reloaded before they expire.
+ *
+ * <p>A value older than refresh-after is still served, and whoever takes the lock first
+ * reloads it. Redis deletes it at expire-after, which replaces the time-to-live of the
+ * {@link RedisCacheConfiguration}. Values are stored in the ordinary {@code RedisCache}
+ * format.
+ *
+ * <p>How much protection a caller gets depends on the method it uses:
+ *
+ * <ul>
+ * <li>{@link #get(Object, Callable)}, which {@code @Cacheable(sync = true)} uses: an old
+ * value is returned at once and reloaded in the background. When there is no value, one
+ * caller loads and the others wait. A load is stored only if the entry has not been
+ * written or evicted meanwhile.</li>
+ * <li>{@link #get(Object)}, which {@code @Cacheable} without {@code sync} uses: the caller
+ * that takes the lock on an old value is told the value is missing, and is expected to
+ * load and {@link #put} it.</li>
+ * </ul>
+ *
+ * <p>{@code CompletableFuture} and reactive return types are not supported. Cache
+ * statistics of {@code RedisCache} are not collected.
+ *
+ *
+ * @author zeroline00
+ * @since 0.1.0
  */
 public class RefreshAheadCache extends RedisCache {
 
@@ -29,6 +52,21 @@ public class RefreshAheadCache extends RedisCache {
 
     private final CacheContext context;
 
+    /**
+     * Creates the cache. Auto-configuration does this for every cache listed under
+     * {@code refresh-ahead.caches}.
+     *
+     * @param name the cache name
+     * @param writer the writer of the cache being replaced
+     * @param configuration the configuration of the cache being replaced
+     * @param refreshAfter the age at which a value is reloaded; shorter than
+     * {@code expireAfter}
+     * @param expireAfter the age at which Redis deletes a value
+     * @param lockLease how long one caller may take to load before another may try
+     * @param waitTimeout how long a caller waits for someone else's load
+     * @param executor runs the background refreshes
+     * @param replay repeats cached method calls for background refreshes
+     */
     public RefreshAheadCache(String name, RedisCacheWriter writer, RedisCacheConfiguration configuration,
             Duration refreshAfter, Duration expireAfter, Duration lockLease, Duration waitTimeout,
             RefreshAheadExecutor executor, MethodReplay replay) {
@@ -38,12 +76,28 @@ public class RefreshAheadCache extends RedisCache {
                 expireAfter.toMillis() - refreshAfter.toMillis(), expireAfter.toMillis());
     }
 
-    /** Internal: used by the data structure operations of this library. */
+    /**
+     * Internal: what the data structure operations of this library need from this cache.
+     *
+     * @return the context of this cache
+     */
     public CacheContext context() {
         return context;
     }
 
-    /** What {@code @Cacheable(sync = true)} and {@code cache.get(key, loader)} call. */
+    /**
+     * Returns the value for the key, loading it if necessary. This is what
+     * {@code @Cacheable(sync = true)} calls.
+     *
+     * <p>If another caller is loading a missing value for longer than the wait timeout, this
+     * caller runs the loader itself and does not store the result.
+     *
+     * @param key the cache key
+     * @param valueLoader loads the value
+     * @return the cached or loaded value
+     * @throws org.springframework.cache.Cache.ValueRetrievalException if the loader fails on
+     * the calling thread; a failed background refresh is only logged
+     */
     @Override
     @SuppressWarnings("unchecked")
     public <T> T get(Object key, Callable<T> valueLoader) {
@@ -53,8 +107,16 @@ public class RefreshAheadCache extends RedisCache {
     }
 
     /**
-     * What {@code cache.get(key)} and {@code @Cacheable} without {@code sync} use. There is no loader here, so
-     * the caller that takes the lock on an old value is told it is missing, and its put stores the new one.
+     * Reads a value when there is no loader, as {@code cache.get(key)} and {@code @Cacheable}
+     * without {@code sync} do.
+     *
+     * <p>Once per refresh period, the caller that takes the lock on a value due for refresh
+     * gets {@code null} although the value is still in Redis, so that it loads and puts a new
+     * one. Code that only reads, and treats {@code null} as "does not exist", has to allow for
+     * this.
+     *
+     * @param key the cache key
+     * @return the stored value, or {@code null} if it is missing or this caller should reload
      */
     @Override
     protected Object lookup(Object key) {
@@ -63,32 +125,64 @@ public class RefreshAheadCache extends RedisCache {
         return read.value() == null || reload ? null : deserializeCacheValue((byte[]) read.value());
     }
 
+    /**
+     * Stores a value with a new expire-after and releases any lock on the key, so that a load
+     * that started earlier cannot overwrite it.
+     *
+     * @throws IllegalArgumentException if the value is {@code null} and the cache does not
+     * allow null values
+     */
     @Override
     public void put(Object key, Object value) {
         context.redis().put(binaryKey(key), serialize(value), context.expireMillis());
     }
 
+    /**
+     * Stores a value only if the key has none. The check and the write are atomic.
+     *
+     * @return {@code null} if the value was stored, otherwise the value already there
+     */
     @Override
     public ValueWrapper putIfAbsent(Object key, Object value) {
         byte[] existing = context.redis().putIfAbsent(binaryKey(key), serialize(value), context.expireMillis());
         return existing == null ? null : new SimpleValueWrapper(value(existing));
     }
 
+    /**
+     * Removes the value and its lock, so that a load that is still running is discarded.
+     */
     @Override
     public void evict(Object key) {
         context.redis().evict(binaryKey(key));
     }
 
+    /**
+     * Like {@link #evict}, and reports whether there was anything to remove.
+     *
+     * @return {@code true} if the key had a value
+     */
     @Override
     public boolean evictIfPresent(Object key) {
         return context.redis().evict(binaryKey(key));
     }
 
+    /**
+     * Removes all entries of this cache.
+     *
+     * @see #invalidate()
+     */
     @Override
     public void clear() {
         invalidate();
     }
 
+    /**
+     * Removes all entries of this cache before returning. Locks and markers are removed first,
+     * so that no load that is still running can store after the values are gone. The keys are
+     * found by pattern, according to the writer's batch strategy.
+     *
+     * @return {@code true} if the cache had entries
+     */
     @Override
     public boolean invalidate() {
         // locks go first, so that no load that is still running can store after the values are gone
@@ -101,11 +195,21 @@ public class RefreshAheadCache extends RedisCache {
         return super.invalidate();
     }
 
+    /**
+     * Not supported yet.
+     *
+     * @throws UnsupportedOperationException always
+     */
     @Override
     public CompletableFuture<ValueWrapper> retrieve(Object key) {
         throw asyncNotSupported();
     }
 
+    /**
+     * Not supported yet.
+     *
+     * @throws UnsupportedOperationException always
+     */
     @Override
     public <T> CompletableFuture<T> retrieve(Object key, Supplier<CompletableFuture<T>> valueLoader) {
         throw asyncNotSupported();

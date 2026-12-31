@@ -7,11 +7,17 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * A data structure entry, seen through one read command. The loader always returns the whole structure, and
- * Redis runs the read command on it, also for a caller whose load is not stored.
+ * Internal: a data structure entry, seen through one read command.
+ *
+ * <p>The loader always returns the whole structure and Redis runs the read command on it,
+ * also for a caller whose load is not stored.
  *
  * @param <L> what the loader returns
  * @param <R> what the caller gets
+ *
+ *
+ * @author zeroline00
+ * @since 0.1.0
  */
 public final class StructureEntry<L, R> implements RefreshEngine.Entry<L, R> {
 
@@ -31,6 +37,17 @@ public final class StructureEntry<L, R> implements RefreshEngine.Entry<L, R> {
 
     private final Function<Object, R> decoder;
 
+    /**
+     * Creates the view of one entry for one read.
+     *
+     * @param context the cache
+     * @param key the cache key, not yet serialized
+     * @param writeCommand the Redis command that adds elements, such as {@code HSET}
+     * @param elements turns the loaded value into the arguments of the write command
+     * @param readCommand the Redis command that answers the caller
+     * @param readArguments the arguments of the read command after the key
+     * @param decoder turns the reply of the read command into the answer
+     */
     public StructureEntry(CacheContext context, Object key, String writeCommand, Function<L, List<byte[]>> elements,
             String readCommand, List<byte[]> readArguments, Function<Object, R> decoder) {
         this.context = context;

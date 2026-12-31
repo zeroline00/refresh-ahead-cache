@@ -44,11 +44,29 @@ import io.github.zeroline00.refreshahead.core.RefreshAheadTemplate;
 import io.github.zeroline00.refreshahead.serializer.JsonElementSerializer;
 import io.github.zeroline00.refreshahead.support.CacheContext;
 
-/** Swaps the configured caches of every {@link RedisCacheManager} for refresh-ahead ones. */
+/**
+ * Auto-configuration that replaces the caches listed under {@code refresh-ahead.caches} of
+ * every {@link RedisCacheManager} bean with {@link RefreshAheadCache} instances, and adds
+ * {@link RefreshAheadTemplate} and the data structure annotations.
+ *
+ * <p>A refresh-after that is not shorter than expire-after fails the startup, and so does a
+ * cache that no manager provides. A manager that creates caches at runtime, which is the
+ * default, provides any name, so a misspelled cache name is not detected with it.
+ *
+ *
+ * @author zeroline00
+ * @since 0.1.0
+ */
 @AutoConfiguration
 @ConditionalOnClass(RedisCacheManager.class)
 @EnableConfigurationProperties(RefreshAheadProperties.class)
 public class RefreshAheadAutoConfiguration {
+
+    /**
+     * Creates the configuration. Called by Spring.
+     */
+    public RefreshAheadAutoConfiguration() {
+    }
 
     @Bean
     @ConditionalOnMissingBean
