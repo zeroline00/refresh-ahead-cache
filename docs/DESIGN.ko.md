@@ -29,3 +29,17 @@
 `BeanPostProcessor`가 `RedisCacheManager`를 프록시로 감싸 `getCache`에서 설정된 캐시만 `RefreshAheadCache`로
 바꿉니다. 직렬화·키 접두어 설정은 원래 캐시의 것을 그대로 씁니다. 갱신 실행기는 `Executor` 빈이 아닙니다.
 빈으로 등록하면 Spring Boot의 기본 task executor가 빠지기 때문입니다.
+
+## 자료구조 캐시
+락·대기·갱신은 `support/RefreshEngine` 하나를 String 캐시와 함께 씁니다. 저장 형식마다 다른 것은 읽기·저장
+방법뿐입니다.
+
+- 빈 결과: Redis는 빈 컬렉션을 둘 수 없어 `{키}:meta`(`0` 비었음, `1` 있음)를 둡니다. 신선도는 meta의 TTL로
+  봅니다. meta가 `1`인데 데이터 키가 없으면 다시 읽습니다.
+- 읽기: 신선도 확인·락·읽기 명령을 스크립트 하나에서 처리합니다.
+- 저장: 락 주인이면 저장 후 읽기 명령을 실행합니다. 아니면 임시 키(`{키}:tmp`)에 써서 같은 명령을 실행하고
+  지웁니다. 순위·음수 인덱스 같은 규칙을 Java로 다시 만들지 않아도 어느 경로에서나 결과가 같습니다.
+- 고치기: 캐시에 있을 때만 적용하고 TTL을 유지하며 락을 지웁니다.
+
+## 패키지
+`annotation`, `cache`, `core`, `serializer`, `aop`, `autoconfigure`, 내부용 `support`.

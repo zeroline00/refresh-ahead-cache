@@ -32,6 +32,11 @@ public class TestApp {
     }
 
     @Bean
+    Shelf shelf(Storage storage) {
+        return new Shelf(storage);
+    }
+
+    @Bean
     JdbcTransactionManager transactionManager(DataSource dataSource) {
         return new JdbcTransactionManager(dataSource);
     }

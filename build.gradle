@@ -1,6 +1,6 @@
 plugins {
     id 'java-library'
-    id 'maven-publish'
+    id 'com.vanniktech.maven.publish' version '0.37.0'
 }
 
 group = 'io.github.zeroline00'
@@ -11,7 +11,6 @@ def bootVersion = findProperty('bootVersion') ?: '4.2.1'
 repositories { mavenCentral() }
 
 java {
-    withSourcesJar()
     toolchain { languageVersion = JavaLanguageVersion.of(findProperty('javaVersion') ?: 21) }
 }
 tasks.withType(JavaCompile).configureEach {
@@ -30,6 +29,8 @@ dependencies {
     compileOnly 'org.springframework:spring-context'
     compileOnly 'org.springframework:spring-aop'
     compileOnly 'org.slf4j:slf4j-api'
+    // only needed for the data structure caches
+    compileOnly 'tools.jackson.core:jackson-databind'
 
     testImplementation boot
     testImplementation 'org.springframework.boot:spring-boot-starter-cache'
@@ -37,6 +38,7 @@ dependencies {
     testImplementation 'org.springframework.boot:spring-boot-starter-jdbc'
     testImplementation 'org.springframework.boot:spring-boot-starter-test'
     testImplementation 'org.aspectj:aspectjweaver'
+    testImplementation 'tools.jackson.core:jackson-databind'
     testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
     testRuntimeOnly 'com.h2database:h2'
 }
@@ -46,6 +48,34 @@ test {
     testLogging { events 'failed'; exceptionFormat 'full' }
 }
 
-publishing {
-    publications { library(MavenPublication) { from components.java } }
+mavenPublishing {
+    // uploads to the Central Portal; releasing the upload stays a manual step there
+    publishToMavenCentral()
+    if (project.hasProperty('signingInMemoryKey')) {
+        signAllPublications()
+    }
+    coordinates(project.group as String, 'refresh-ahead-cache', project.version as String)
+    pom {
+        name = 'refresh-ahead-cache'
+        description = 'Refresh-ahead Redis caching for Spring: @Cacheable, hashes, lists, sets and sorted sets'
+        url = 'https://github.com/zeroline00/refresh-ahead-cache'
+        licenses {
+            license {
+                name = 'MIT License'
+                url = 'https://opensource.org/license/mit'
+            }
+        }
+        developers {
+            developer {
+                id = 'zeroline00'
+                name = 'zeroline00'
+                url = 'https://github.com/zeroline00'
+            }
+        }
+        scm {
+            url = 'https://github.com/zeroline00/refresh-ahead-cache'
+            connection = 'scm:git:https://github.com/zeroline00/refresh-ahead-cache.git'
+            developerConnection = 'scm:git:ssh://git@github.com/zeroline00/refresh-ahead-cache.git'
+        }
+    }
 }

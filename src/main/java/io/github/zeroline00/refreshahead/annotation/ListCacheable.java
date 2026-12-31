@@ -1,0 +1,23 @@
+package io.github.zeroline00.refreshahead.annotation;
+
+import java.lang.annotation.Documented;
+import java.lang.annotation.ElementType;
+import java.lang.annotation.Retention;
+import java.lang.annotation.RetentionPolicy;
+import java.lang.annotation.Target;
+
+/**
+ * Caches the result as a Redis list, refreshed ahead of expiry. The method must return a {@code List<T>}.
+ * Evict with Spring's {@code @CacheEvict}.
+ */
+@Documented
+@Target(ElementType.METHOD)
+@Retention(RetentionPolicy.RUNTIME)
+public @interface ListCacheable {
+
+    /** A cache configured under {@code refresh-ahead.caches}. */
+    String cacheNames();
+
+    /** SpEL over the arguments, for example {@code #id}. Empty means the key {@code @Cacheable} would use. */
+    String key() default "";
+}

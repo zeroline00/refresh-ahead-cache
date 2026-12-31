@@ -4,7 +4,8 @@
 
 [한국어](README.ko.md)
 
-`refresh-ahead-cache` gives a Redis cache two ages instead of one. Your code stays as it is.
+`refresh-ahead-cache` gives a Redis cache two ages instead of one. Your `@Cacheable` code stays as it is,
+and Redis hashes, lists, sets and sorted sets can be cached the same way.
 
 - `refresh-after`: the value is due. It is still served, and **one** caller reloads it in the background.
 - `expire-after`: Redis deletes it.
@@ -43,6 +44,50 @@ took longer than `lock-lease`.
 
 If a refresh fails, the old value keeps being served and nothing retries until `lock-lease` has passed.
 
+## Hashes, lists, sets and sorted sets
+
+`@Cacheable` keeps a value as one string and always reads all of it. `RefreshAheadTemplate` keeps it as a
+Redis data structure and reads the part you ask for. The loader always returns the whole thing; it is called
+when the entry is missing or due, with the same locking as above.
+
+```java
+Optional<Integer> price = template.opsForHash("products")
+        .get(id, "price", Integer.class, () -> repository.fields(id));
+
+List<Scored<Item>> top10 = template.opsForZSet("ranking")
+        .reverseRange("daily", 0, 9, Item.class, () -> repository.ranking());
+
+boolean targeted = template.opsForSet("coupon-targets")
+        .contains(couponId, userId, () -> repository.targets(couponId));
+```
+
+| | reads | changes to a cached entry | annotation |
+| --- | --- | --- | --- |
+| Hash | `get`, `multiGet`, `entries`, `size` | `put`, `delete` | `@HashCacheable` |
+| List | `range`, `get`, `size` | | `@ListCacheable` |
+| Set | `contains`, `members`, `size` | `add`, `remove` | `@SetCacheable` |
+| Sorted set | `range`, `reverseRange`, `rank`, `reverseRank`, `score`, `size` | `incrementScore`, `remove` | `@ZSetCacheable` |
+
+The annotations store what the method returns and give all of it back. Evict with `@CacheEvict`.
+
+```java
+@HashCacheable(cacheNames = "products", key = "#id")
+public Map<String, Object> product(String id) { ... }
+
+@CacheEvict(cacheNames = "products", key = "#id")
+public void changed(String id) { }
+```
+
+- A hash can be the fields of one object, or many records with one field each. Either way it expires and is
+  refreshed as a whole.
+- A change (`put`, `add`, ...) applies only if the entry is cached, keeps its expiry, and returns whether it
+  applied. It never creates an entry, which would look complete while holding only your change.
+- Empty results are cached too. A second key, `{name::key}:meta`, records that the entry is loaded.
+- Elements are stored as JSON, so you need `tools.jackson.core:jackson-databind` (Jackson 3). A
+  `JsonMapper` bean is used if you have one.
+- Indexes and ranges work as in Redis: the end is inclusive, `-1` is the last one.
+- `@EnableCaching` is needed, and the name must be listed under `refresh-ahead.caches`.
+
 ## Install
 
 Not on Maven Central yet. Build it into your local repository (JDK 21):
@@ -57,6 +102,14 @@ repositories { mavenLocal(); mavenCentral() }
 dependencies {
     implementation 'io.github.zeroline00:refresh-ahead-cache:0.1.0' // x-release-please-version
 }
+```
+
+```xml
+<dependency>
+  <groupId>io.github.zeroline00</groupId>
+  <artifactId>refresh-ahead-cache</artifactId>
+  <version>0.1.0</version> <!-- x-release-please-version -->
+</dependency>
 ```
 
 Spring Boot 4.1 and 4.2, Java 17+, with `spring.cache.type=redis`. Tested against a single Redis 8.
@@ -76,6 +129,11 @@ Spring Boot 4.1 and 4.2, Java 17+, with `spring.cache.type=redis`. Tested agains
 - Refresh happens on reads. An entry nobody reads simply expires.
 - Loading exactly once is not guaranteed: after `wait-timeout` or `lock-lease` another caller loads too.
 - These caches do not show up in Spring Data Redis cache statistics.
+- A change to an entry discards any refresh that is running. A key that is changed all the time will not be
+  refreshed; this is a cache, not the place to keep live counters.
+- A template loader runs as you wrote it. If it needs a transaction in the background, open one inside it.
+- Storing a very large collection blocks Redis for that moment.
+- Use one kind per cache name: `@Cacheable` and the data structures do not mix.
 - Redis Cluster: the lock key is put in the same slot as its value, but this has not been tested on a cluster.
 - Changing the two durations affects how existing entries are judged until they are next written, because age
   is worked out from the remaining TTL. The stored format is the ordinary `RedisCache` one, so you can add or

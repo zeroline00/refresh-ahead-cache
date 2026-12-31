@@ -1,4 +1,4 @@
-package io.github.zeroline00.refreshahead;
+package io.github.zeroline00.refreshahead.aop;
 
 import java.lang.reflect.Method;
 import java.util.ArrayDeque;
@@ -16,7 +16,7 @@ import org.springframework.util.ReflectionUtils;
  * loader Spring passes to the cache would skip the advice around the cache, a transaction for example, and
  * AspectJ advice cannot run on another thread's invocation.
  */
-final class MethodReplay implements MethodInterceptor {
+public final class MethodReplay implements MethodInterceptor {
 
     private final ThreadLocal<Deque<MethodInvocation>> calls = ThreadLocal.withInitial(ArrayDeque::new);
 
@@ -42,8 +42,10 @@ final class MethodReplay implements MethodInterceptor {
      * Returns a task that repeats the current method call and hands the lock to the cache it reaches, or null
      * if the loader did not come from {@code @Cacheable}, in which case the loader itself is all there is.
      */
-    Callable<Object> of(Callable<?> valueLoader, String cache, byte[] key, String token) {
-        if (!valueLoader.getClass().getName().startsWith("org.springframework.cache.interceptor.")
+    public Callable<Object> of(Object valueLoader, String cache, byte[] key, String token) {
+        boolean fromMethod = valueLoader instanceof MethodLoader<?>
+                || valueLoader.getClass().getName().startsWith("org.springframework.cache.interceptor.");
+        if (!fromMethod
                 || !(calls.get().peek() instanceof ProxyMethodInvocation current)) {
             return null;
         }
@@ -64,7 +66,7 @@ final class MethodReplay implements MethodInterceptor {
     }
 
     /** The lock token if this thread is replaying a call in order to refresh that entry, else null. */
-    String claim(String cache, byte[] key) {
+    public String claim(String cache, byte[] key) {
         Target target = replaying.get();
         if (target == null || !target.cache.equals(cache) || !Arrays.equals(target.key, key)) {
             return null;

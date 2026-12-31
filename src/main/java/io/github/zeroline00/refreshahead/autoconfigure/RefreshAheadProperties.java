@@ -1,4 +1,4 @@
-package io.github.zeroline00.refreshahead;
+package io.github.zeroline00.refreshahead.autoconfigure;
 
 import java.time.Duration;
 import java.util.LinkedHashMap;
@@ -49,7 +49,7 @@ public class RefreshAheadProperties {
         return caches;
     }
 
-    void validate() {
+    public void validate() {
         require(isPositive(lockLease), "refresh-ahead.lock-lease must be at least 1ms");
         require(isPositive(waitTimeout), "refresh-ahead.wait-timeout must be at least 1ms");
         require(refreshThreads > 0, "refresh-ahead.refresh-threads must be at least 1");

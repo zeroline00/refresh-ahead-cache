@@ -21,6 +21,8 @@ import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.data.redis.cache.RedisCacheManager;
 import org.springframework.data.redis.core.StringRedisTemplate;
 
+import io.github.zeroline00.refreshahead.cache.RefreshAheadCache;
+
 class RefreshAheadCacheTest {
 
     static ConfigurableApplicationContext context;

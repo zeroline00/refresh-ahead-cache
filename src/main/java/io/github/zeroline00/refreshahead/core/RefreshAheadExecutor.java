@@ -1,4 +1,4 @@
-package io.github.zeroline00.refreshahead;
+package io.github.zeroline00.refreshahead.core;
 
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
@@ -22,7 +22,7 @@ public class RefreshAheadExecutor implements AutoCloseable {
         this.owned = null;
     }
 
-    RefreshAheadExecutor(int threads) {
+    public RefreshAheadExecutor(int threads) {
         AtomicInteger number = new AtomicInteger();
         // no queue: a queued refresh would use up its lock lease while waiting
         ThreadPoolExecutor pool = new ThreadPoolExecutor(threads, threads, 60, TimeUnit.SECONDS,
@@ -36,7 +36,7 @@ public class RefreshAheadExecutor implements AutoCloseable {
         this.owned = pool;
     }
 
-    void execute(Runnable task) {
+    public void execute(Runnable task) {
         executor.execute(task);
     }
 

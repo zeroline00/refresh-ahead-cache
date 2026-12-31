@@ -1,0 +1,259 @@
+package io.github.zeroline00.refreshahead.support;
+
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+
+import org.springframework.data.redis.cache.RedisCacheWriter;
+import org.springframework.data.redis.connection.ReturnType;
+
+/**
+ * The Lua scripts. KEYS[1] is the value and KEYS[2] its lock. Data structures also have KEYS[3], which says
+ * that the entry is loaded and whether it is empty, because Redis cannot hold an empty collection.
+ */
+public final class RedisScripts {
+
+    /*
+     * ARGV: token, lease ms, PTTL above which the value is fresh, expire-after ms, lock if missing (0/1).
+     * Returns {state, value}.
+     */
+    private static final byte[] READ = script("""
+            local value = redis.call('GET', KEYS[1])
+            if value then
+              local left = redis.call('PTTL', KEYS[1])
+              if left > tonumber(ARGV[3]) and left <= tonumber(ARGV[4]) then return {0, value} end
+            elseif ARGV[5] == '0' then
+              return {4, ''}
+            end
+            local locked = redis.call('SET', KEYS[2], ARGV[1], 'NX', 'PX', ARGV[2])
+            if value then
+              return {locked and 1 or 2, value}
+            end
+            return {locked and 3 or 4, ''}
+            """);
+
+    /* ARGV: token, value, expire-after ms. Stores only if the caller still holds the lock. */
+    private static final byte[] SAVE = script("""
+            if redis.call('GET', KEYS[2]) ~= ARGV[1] then return 0 end
+            redis.call('SET', KEYS[1], ARGV[2], 'PX', ARGV[3])
+            redis.call('DEL', KEYS[2])
+            return 1
+            """);
+
+    private static final byte[] RELEASE = script("""
+            if redis.call('GET', KEYS[2]) == ARGV[1] then return redis.call('DEL', KEYS[2]) end
+            return 0
+            """);
+
+    /* ARGV: value, expire-after ms. Also takes the lock away so a running load cannot overwrite this. */
+    private static final byte[] PUT = script("""
+            redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
+            redis.call('DEL', KEYS[2])
+            return 1
+            """);
+
+    /* ARGV: value, expire-after ms. Returns the value already there, or nothing after storing. */
+    private static final byte[] PUT_IF_ABSENT = script("""
+            local existing = redis.call('GET', KEYS[1])
+            if existing then return existing end
+            redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
+            redis.call('DEL', KEYS[2])
+            return false
+            """);
+
+    private static final byte[] EVICT = script("""
+            redis.call('DEL', KEYS[2])
+            local loaded = redis.call('DEL', KEYS[3])
+            return redis.call('DEL', KEYS[1]) + loaded
+            """);
+
+    /* ARGV: token, lease ms, fresh above, expire-after ms, read command, its arguments. */
+    private static final byte[] READ_STRUCTURE = script("""
+            local flag = redis.call('GET', KEYS[3])
+            local present = flag == '0' or (flag == '1' and redis.call('EXISTS', KEYS[1]) == 1)
+            local state
+            if present then
+              local left = redis.call('PTTL', KEYS[3])
+              if left > tonumber(ARGV[3]) and left <= tonumber(ARGV[4]) then state = 0 end
+            end
+            if not state then
+              local locked = redis.call('SET', KEYS[2], ARGV[1], 'NX', 'PX', ARGV[2])
+              if not present then return {locked and 3 or 4} end
+              state = locked and 1 or 2
+            end
+            return {state, redis.call(ARGV[5], KEYS[1], unpack(ARGV, 6))}
+            """);
+
+    /*
+     * ARGV: token, expire-after ms, write command, number of elements arguments n, those n arguments, read
+     * command, its arguments. Stores and reads if the caller holds the lock. Otherwise reads from a throwaway
+     * copy (KEYS[4]), so the answer is worked out by Redis either way. Returns {stored, result}.
+     */
+    private static final byte[] STORE_STRUCTURE = script("""
+            local owner = redis.call('GET', KEYS[2]) == ARGV[1]
+            local target = owner and KEYS[1] or KEYS[4]
+            redis.call('DEL', target)
+            local n = tonumber(ARGV[4])
+            local last = 4 + n
+            for i = 5, last, 1000 do
+              redis.call(ARGV[3], target, unpack(ARGV, i, math.min(i + 999, last)))
+            end
+            local result = redis.call(ARGV[last + 1], target, unpack(ARGV, last + 2))
+            if owner then
+              if n > 0 then redis.call('PEXPIRE', target, ARGV[2]) end
+              redis.call('SET', KEYS[3], n > 0 and '1' or '0', 'PX', ARGV[2])
+              redis.call('DEL', KEYS[2])
+            else
+              redis.call('DEL', target)
+            end
+            return {owner and 1 or 0, result}
+            """);
+
+    /*
+     * ARGV: write command, its arguments. Changes only an entry that is cached, keeps its expiry, and takes
+     * the lock away so that a load which started earlier is discarded. Returns {applied, result}.
+     */
+    private static final byte[] CHANGE_STRUCTURE = script("""
+            redis.call('DEL', KEYS[2])
+            local flag = redis.call('GET', KEYS[3])
+            if not flag or (flag == '1' and redis.call('EXISTS', KEYS[1]) == 0) then return {0} end
+            local left = redis.call('PTTL', KEYS[3])
+            if left <= 0 then return {0} end
+            local result = redis.call(ARGV[1], KEYS[1], unpack(ARGV, 2))
+            local exists = redis.call('EXISTS', KEYS[1])
+            if exists == 1 then redis.call('PEXPIRE', KEYS[1], left) end
+            redis.call('SET', KEYS[3], exists == 1 and '1' or '0', 'PX', left)
+            return {1, result}
+            """);
+
+    public enum State {
+        FRESH, STALE_LOCKED, STALE, MISSING_LOCKED, MISSING;
+
+        public boolean hasValue() {
+            return this == FRESH || this == STALE_LOCKED || this == STALE;
+        }
+    }
+
+    public record Read(State state, Object value) {
+    }
+
+    /** {@code applied} is false if the entry was not cached, or the lock was lost. */
+    public record Result(boolean applied, Object value) {
+    }
+
+    private final RedisCacheWriter writer;
+
+    public RedisScripts(RedisCacheWriter writer) {
+        this.writer = writer;
+    }
+
+    public Read read(byte[] key, String token, long leaseMillis, long freshAboveMillis, long expireMillis,
+            boolean lockIfMissing) {
+        List<Object> reply = eval(READ, ReturnType.MULTI, keys(key), bytes(token), bytes(leaseMillis),
+                bytes(freshAboveMillis), bytes(expireMillis), bytes(lockIfMissing ? 1 : 0));
+        return toRead(reply);
+    }
+
+    public boolean save(byte[] key, String token, byte[] value, long expireMillis) {
+        Long saved = eval(SAVE, ReturnType.INTEGER, keys(key), bytes(token), value, bytes(expireMillis));
+        return saved == 1;
+    }
+
+    public void release(byte[] key, String token) {
+        eval(RELEASE, ReturnType.INTEGER, keys(key), bytes(token));
+    }
+
+    public void put(byte[] key, byte[] value, long expireMillis) {
+        eval(PUT, ReturnType.INTEGER, keys(key), value, bytes(expireMillis));
+    }
+
+    public byte[] putIfAbsent(byte[] key, byte[] value, long expireMillis) {
+        return eval(PUT_IF_ABSENT, ReturnType.VALUE, keys(key), value, bytes(expireMillis));
+    }
+
+    public boolean evict(byte[] key) {
+        Long deleted = eval(EVICT, ReturnType.INTEGER, new byte[][] { key, lockKey(key), metaKey(key) });
+        return deleted > 0;
+    }
+
+    public Read readStructure(byte[] key, String token, long leaseMillis, long freshAboveMillis,
+            long expireMillis, String command, List<byte[]> arguments) {
+        List<byte[]> args = new ArrayList<>(List.of(bytes(token), bytes(leaseMillis), bytes(freshAboveMillis),
+                bytes(expireMillis), bytes(command)));
+        args.addAll(arguments);
+        List<Object> reply = eval(READ_STRUCTURE, ReturnType.MULTI,
+                new byte[][] { key, lockKey(key), metaKey(key) }, args.toArray(byte[][]::new));
+        return toRead(reply);
+    }
+
+    public Result storeStructure(byte[] key, String token, long expireMillis, String writeCommand,
+            List<byte[]> elements, String readCommand, List<byte[]> readArguments) {
+        List<byte[]> args = new ArrayList<>(List.of(bytes(token), bytes(expireMillis), bytes(writeCommand),
+                bytes(elements.size())));
+        args.addAll(elements);
+        args.add(bytes(readCommand));
+        args.addAll(readArguments);
+        List<Object> reply = eval(STORE_STRUCTURE, ReturnType.MULTI,
+                new byte[][] { key, lockKey(key), metaKey(key), suffixed(key, ":tmp") },
+                args.toArray(byte[][]::new));
+        return toResult(reply);
+    }
+
+    public Result changeStructure(byte[] key, String command, List<byte[]> arguments) {
+        List<byte[]> args = new ArrayList<>();
+        args.add(bytes(command));
+        args.addAll(arguments);
+        List<Object> reply = eval(CHANGE_STRUCTURE, ReturnType.MULTI,
+                new byte[][] { key, lockKey(key), metaKey(key) }, args.toArray(byte[][]::new));
+        return toResult(reply);
+    }
+
+    public static byte[] lockKey(byte[] key) {
+        return suffixed(key, ":lock");
+    }
+
+    public static byte[] metaKey(byte[] key) {
+        return suffixed(key, ":meta");
+    }
+
+    /**
+     * {@code {value-key}:suffix} hashes to the same cluster slot as the value key. A key that already has a
+     * hash tag keeps it, so only the suffix is added.
+     */
+    private static byte[] suffixed(byte[] key, String suffix) {
+        String text = new String(key, StandardCharsets.ISO_8859_1);
+        int open = text.indexOf('{');
+        boolean tagged = open >= 0 && text.indexOf('}', open + 1) > open + 1;
+        String result = tagged ? text + suffix : "{" + text + "}" + suffix;
+        return result.getBytes(StandardCharsets.ISO_8859_1);
+    }
+
+    private static Read toRead(List<Object> reply) {
+        State state = State.values()[((Number) reply.get(0)).intValue()];
+        return new Read(state, state.hasValue() && reply.size() > 1 ? reply.get(1) : null);
+    }
+
+    private static Result toResult(List<Object> reply) {
+        return new Result(((Number) reply.get(0)).intValue() == 1, reply.size() > 1 ? reply.get(1) : null);
+    }
+
+    private static byte[][] keys(byte[] key) {
+        return new byte[][] { key, lockKey(key) };
+    }
+
+    private <T> T eval(byte[] script, ReturnType type, byte[][] keys, byte[]... args) {
+        byte[][] keysAndArgs = new byte[keys.length + args.length][];
+        System.arraycopy(keys, 0, keysAndArgs, 0, keys.length);
+        System.arraycopy(args, 0, keysAndArgs, keys.length, args.length);
+        return writer.execute(connection -> connection.scriptingCommands()
+            .eval(script, type, keys.length, keysAndArgs));
+    }
+
+    private static byte[] script(String source) {
+        return source.getBytes(StandardCharsets.UTF_8);
+    }
+
+    private static byte[] bytes(Object value) {
+        return value.toString().getBytes(StandardCharsets.UTF_8);
+    }
+}
