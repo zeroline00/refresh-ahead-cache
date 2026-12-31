@@ -4,7 +4,7 @@ plugins {
 }
 
 group = 'io.github.zeroline00'
-version = '0.1.0' // x-release-please-version
+version = '1.0.0' // x-release-please-version
 
 def bootVersion = findProperty('bootVersion') ?: '4.2.1'
 

@@ -100,7 +100,7 @@ cd refresh-ahead-cache && ./gradlew publishToMavenLocal
 ```groovy
 repositories { mavenLocal(); mavenCentral() }
 dependencies {
-    implementation 'io.github.zeroline00:refresh-ahead-cache:0.1.0' // x-release-please-version
+    implementation 'io.github.zeroline00:refresh-ahead-cache:1.0.0' // x-release-please-version
 }
 ```
 
@@ -108,7 +108,7 @@ dependencies {
 <dependency>
   <groupId>io.github.zeroline00</groupId>
   <artifactId>refresh-ahead-cache</artifactId>
-  <version>0.1.0</version> <!-- x-release-please-version -->
+  <version>1.0.0</version> <!-- x-release-please-version -->
 </dependency>
 ```
 
