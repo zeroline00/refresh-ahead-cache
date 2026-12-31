@@ -1,0 +1,51 @@
+plugins {
+    id 'java-library'
+    id 'maven-publish'
+}
+
+group = 'io.github.zeroline00'
+version = '0.1.0' // x-release-please-version
+
+def bootVersion = findProperty('bootVersion') ?: '4.2.1'
+
+repositories { mavenCentral() }
+
+java {
+    withSourcesJar()
+    toolchain { languageVersion = JavaLanguageVersion.of(findProperty('javaVersion') ?: 21) }
+}
+tasks.withType(JavaCompile).configureEach {
+    options.release = 17
+    options.encoding = 'UTF-8'
+    options.compilerArgs << '-parameters'
+}
+
+dependencies {
+    def boot = platform("org.springframework.boot:spring-boot-dependencies:$bootVersion")
+
+    // the application already has all of these
+    compileOnly boot
+    compileOnly 'org.springframework.boot:spring-boot-autoconfigure'
+    compileOnly 'org.springframework.data:spring-data-redis'
+    compileOnly 'org.springframework:spring-context'
+    compileOnly 'org.springframework:spring-aop'
+    compileOnly 'org.slf4j:slf4j-api'
+
+    testImplementation boot
+    testImplementation 'org.springframework.boot:spring-boot-starter-cache'
+    testImplementation 'org.springframework.boot:spring-boot-starter-data-redis'
+    testImplementation 'org.springframework.boot:spring-boot-starter-jdbc'
+    testImplementation 'org.springframework.boot:spring-boot-starter-test'
+    testImplementation 'org.aspectj:aspectjweaver'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+    testRuntimeOnly 'com.h2database:h2'
+}
+
+test {
+    useJUnitPlatform()
+    testLogging { events 'failed'; exceptionFormat 'full' }
+}
+
+publishing {
+    publications { library(MavenPublication) { from components.java } }
+}
