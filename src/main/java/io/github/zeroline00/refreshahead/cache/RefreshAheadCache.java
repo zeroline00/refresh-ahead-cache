@@ -12,6 +12,7 @@ import org.springframework.cache.support.SimpleValueWrapper;
 import org.springframework.data.redis.cache.RedisCache;
 import org.springframework.data.redis.cache.RedisCacheConfiguration;
 import org.springframework.data.redis.cache.RedisCacheWriter;
+import org.springframework.data.redis.cache.CacheStatistics;
 
 import io.github.zeroline00.refreshahead.aop.MethodReplay;
 import io.github.zeroline00.refreshahead.core.RefreshAheadExecutor;
@@ -39,8 +40,11 @@ import io.github.zeroline00.refreshahead.support.RefreshEngine;
  * load and {@link #put} it.</li>
  * </ul>
  *
- * <p>{@code CompletableFuture} and reactive return types are not supported. Cache
- * statistics of {@code RedisCache} are not collected.
+ * <p>{@link #getStatistics()} counts gets, hits, misses, puts and evictions, whether or
+ * not statistics are enabled on the cache manager. Removals by {@link #clear()} are not
+ * counted.
+ *
+ * <p>{@code CompletableFuture} and reactive return types are not supported.
  *
  *
  * @author zeroline00
@@ -72,7 +76,7 @@ public class RefreshAheadCache extends RedisCache {
             RefreshAheadExecutor executor, MethodReplay replay) {
         super(name, writer, configuration);
         this.context = new CacheContext(name, new RedisScripts(writer),
-                new RefreshEngine(executor, replay, waitTimeout.toNanos()), this::binaryKey, lockLease.toMillis(),
+                new RefreshEngine(name, executor, replay, waitTimeout.toNanos()), this::binaryKey, lockLease.toMillis(),
                 expireAfter.toMillis() - refreshAfter.toMillis(), expireAfter.toMillis());
     }
 
@@ -122,7 +126,9 @@ public class RefreshAheadCache extends RedisCache {
     protected Object lookup(Object key) {
         RedisScripts.Read read = read(binaryKey(key), UUID.randomUUID().toString(), false);
         boolean reload = read.state() == RedisScripts.State.STALE_LOCKED;
-        return read.value() == null || reload ? null : deserializeCacheValue((byte[]) read.value());
+        boolean missing = read.value() == null || reload;
+        context.engine().countGet(!missing);
+        return missing ? null : deserializeCacheValue((byte[]) read.value());
     }
 
     /**
@@ -135,6 +141,7 @@ public class RefreshAheadCache extends RedisCache {
     @Override
     public void put(Object key, Object value) {
         context.redis().put(binaryKey(key), serialize(value), context.expireMillis());
+        context.engine().countPut();
     }
 
     /**
@@ -145,7 +152,11 @@ public class RefreshAheadCache extends RedisCache {
     @Override
     public ValueWrapper putIfAbsent(Object key, Object value) {
         byte[] existing = context.redis().putIfAbsent(binaryKey(key), serialize(value), context.expireMillis());
-        return existing == null ? null : new SimpleValueWrapper(value(existing));
+        if (existing == null) {
+            context.engine().countPut();
+            return null;
+        }
+        return new SimpleValueWrapper(value(existing));
     }
 
     /**
@@ -153,7 +164,7 @@ public class RefreshAheadCache extends RedisCache {
      */
     @Override
     public void evict(Object key) {
-        context.redis().evict(binaryKey(key));
+        evictIfPresent(key);
     }
 
     /**
@@ -163,7 +174,11 @@ public class RefreshAheadCache extends RedisCache {
      */
     @Override
     public boolean evictIfPresent(Object key) {
-        return context.redis().evict(binaryKey(key));
+        boolean evicted = context.redis().evict(binaryKey(key));
+        if (evicted) {
+            context.engine().countDelete();
+        }
+        return evicted;
     }
 
     /**
@@ -190,9 +205,19 @@ public class RefreshAheadCache extends RedisCache {
                 ? getCacheConfiguration().getKeyPrefixFor(getName()) : "";
         for (String suffix : new String[] { ":lock", ":meta" }) {
             getCacheWriter().invalidate(getName(), serializeCacheKey("{" + prefix + "*}" + suffix));
-            getCacheWriter().invalidate(getName(), serializeCacheKey(prefix + "*" + suffix));
+            getCacheWriter().invalidate(getName(), serializeCacheKey("{*}" + prefix + "*" + suffix));
         }
         return super.invalidate();
+    }
+
+    /**
+     * Returns what this cache has counted since it was created.
+     *
+     * @return the statistics
+     */
+    @Override
+    public CacheStatistics getStatistics() {
+        return context.engine().statistics();
     }
 
     /**
@@ -275,9 +300,14 @@ public class RefreshAheadCache extends RedisCache {
             Object storeValue = preProcessCacheValue(loaded);
             if (storeValue == null) {
                 // null is not cacheable here: drop the old value rather than keep serving it
-                context.redis().evict(key);
+                if (context.redis().drop(key, token)) {
+                    context.engine().countDelete();
+                }
             }
-            else if (!context.redis().save(key, token, serializeCacheValue(storeValue), context.expireMillis())) {
+            else if (context.redis().save(key, token, serializeCacheValue(storeValue), context.expireMillis())) {
+                context.engine().countPut();
+            }
+            else {
                 log.warn("Discarded a load for cache '{}': the entry was changed, or the load outlived lock-lease",
                         getName());
             }

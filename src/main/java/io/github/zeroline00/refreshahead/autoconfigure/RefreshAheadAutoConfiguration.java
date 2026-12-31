@@ -1,12 +1,19 @@
 package io.github.zeroline00.refreshahead.autoconfigure;
 
+import java.lang.annotation.Annotation;
 import java.lang.reflect.Method;
 import java.util.Collection;
+import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Collectors;
 
 import org.aopalliance.intercept.MethodInterceptor;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.aop.Advisor;
 import org.springframework.aop.framework.ProxyFactory;
 import org.springframework.aop.support.AopUtils;
@@ -23,6 +30,7 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.cache.Cache;
+import org.springframework.cache.CacheManager;
 import org.springframework.cache.annotation.AnnotationCacheOperationSource;
 import org.springframework.cache.interceptor.CacheOperation;
 import org.springframework.cache.interceptor.CacheOperationSource;
@@ -35,6 +43,7 @@ import org.springframework.core.annotation.AnnotatedElementUtils;
 import org.springframework.data.redis.cache.RedisCache;
 import org.springframework.data.redis.cache.RedisCacheManager;
 import org.springframework.util.ClassUtils;
+import org.springframework.util.ReflectionUtils;
 
 import io.github.zeroline00.refreshahead.aop.MethodReplay;
 import io.github.zeroline00.refreshahead.aop.StructureCacheInterceptor;
@@ -43,6 +52,7 @@ import io.github.zeroline00.refreshahead.core.RefreshAheadExecutor;
 import io.github.zeroline00.refreshahead.core.RefreshAheadTemplate;
 import io.github.zeroline00.refreshahead.serializer.JsonElementSerializer;
 import io.github.zeroline00.refreshahead.support.CacheContext;
+import tools.jackson.databind.json.JsonMapper;
 
 /**
  * Auto-configuration that replaces the caches listed under {@code refresh-ahead.caches} of
@@ -51,7 +61,8 @@ import io.github.zeroline00.refreshahead.support.CacheContext;
  *
  * <p>A refresh-after that is not shorter than expire-after fails the startup, and so does a
  * cache that no manager provides. A manager that creates caches at runtime, which is the
- * default, provides any name, so a misspelled cache name is not detected with it.
+ * default, provides any name, so a name that no annotation and no declared cache uses is
+ * only logged as a warning.
  *
  *
  * @author zeroline00
@@ -89,8 +100,19 @@ public class RefreshAheadAutoConfiguration {
             throw new IllegalStateException(
                     "refresh-ahead data structure caches need tools.jackson.core:jackson-databind");
         }
-        return new JsonElementSerializer(beanFactory.getBeanProvider(tools.jackson.databind.json.JsonMapper.class)
-            .getIfUnique(() -> tools.jackson.databind.json.JsonMapper.builder().build()));
+        return Jackson.serializer(beanFactory);
+    }
+
+    /**
+     * Everything that mentions a Jackson type. It is a class of its own because Spring reads the method
+     * signatures of the configuration class, lambdas included, also when Jackson is not there.
+     */
+    private static final class Jackson {
+
+        static JsonElementSerializer serializer(BeanFactory beanFactory) {
+            return new JsonElementSerializer(beanFactory.getBeanProvider(JsonMapper.class)
+                .getIfUnique(() -> JsonMapper.builder().build()));
+        }
     }
 
     @Bean
@@ -113,8 +135,15 @@ public class RefreshAheadAutoConfiguration {
 
     @Bean
     static CacheManagerWrapper refreshAheadCacheManagerWrapper(ObjectProvider<RefreshAheadProperties> properties,
-            ObjectProvider<RefreshAheadExecutor> executor, ObjectProvider<MethodReplay> replay) {
-        return new CacheManagerWrapper(properties, executor, replay);
+            ObjectProvider<RefreshAheadExecutor> executor, ObjectProvider<MethodReplay> replay,
+            ObjectProvider<CacheManager> primary, UsedCacheNames used) {
+        return new CacheManagerWrapper(properties, executor, replay, primary, used);
+    }
+
+    @Bean
+    @Role(BeanDefinition.ROLE_INFRASTRUCTURE)
+    static UsedCacheNames refreshAheadUsedCacheNames() {
+        return new UsedCacheNames();
     }
 
     @Bean
@@ -125,12 +154,13 @@ public class RefreshAheadAutoConfiguration {
 
     @Bean
     @Role(BeanDefinition.ROLE_INFRASTRUCTURE)
-    static Advisor refreshAheadMethodReplayAdvisor(MethodReplay replay) {
+    static Advisor refreshAheadMethodReplayAdvisor(MethodReplay replay, UsedCacheNames used) {
         // its own source: asking for the application's bean here would be a circular reference at startup
         CacheOperationSource operations = new AnnotationCacheOperationSource(false);
         StaticMethodMatcherPointcut cacheable = new StaticMethodMatcherPointcut() {
             @Override
             public boolean matches(Method method, Class<?> targetClass) {
+                used.scan(targetClass, operations);
                 Collection<CacheOperation> found = operations.getCacheOperations(method, targetClass);
                 return found != null && found.stream().anyMatch(CacheableOperation.class::isInstance)
                         || isStructureCacheable(method, targetClass);
@@ -141,7 +171,42 @@ public class RefreshAheadAutoConfiguration {
         return advisor;
     }
 
+    /** The cache names that annotations in the application refer to. */
+    static final class UsedCacheNames {
+
+        private final Set<Class<?>> scanned = ConcurrentHashMap.newKeySet();
+
+        private final Set<String> names = ConcurrentHashMap.newKeySet();
+
+        /** Looks at all methods of a class: proxy creation asks only until the first method matches. */
+        void scan(Class<?> type, CacheOperationSource operations) {
+            if (!scanned.add(type)) {
+                return;
+            }
+            ReflectionUtils.doWithMethods(type, method -> {
+                Collection<CacheOperation> found = operations.getCacheOperations(method, type);
+                if (found != null) {
+                    found.forEach(operation -> names.addAll(operation.getCacheNames()));
+                }
+                Method specific = AopUtils.getMostSpecificMethod(method, type);
+                for (Class<? extends Annotation> annotation : StructureCacheInterceptor.ANNOTATIONS) {
+                    var structure = AnnotatedElementUtils.findMergedAnnotationAttributes(specific, annotation,
+                            false, false);
+                    if (structure != null) {
+                        names.add(structure.getString("cacheNames"));
+                    }
+                }
+            });
+        }
+
+        boolean contains(String name) {
+            return names.contains(name);
+        }
+    }
+
     static final class CacheManagerWrapper implements BeanPostProcessor, SmartInitializingSingleton {
+
+        private static final Logger log = LoggerFactory.getLogger(CacheManagerWrapper.class);
 
         private final ObjectProvider<RefreshAheadProperties> properties;
 
@@ -149,12 +214,19 @@ public class RefreshAheadAutoConfiguration {
 
         private final ObjectProvider<MethodReplay> replay;
 
+        private final ObjectProvider<CacheManager> primary;
+
+        private final UsedCacheNames used;
+
         private final Map<RedisCache, RefreshAheadCache> replacements = new ConcurrentHashMap<>();
 
         private final Map<String, RedisCacheManager> managers = new ConcurrentHashMap<>();
 
         CacheManagerWrapper(ObjectProvider<RefreshAheadProperties> properties,
-                ObjectProvider<RefreshAheadExecutor> executor, ObjectProvider<MethodReplay> replay) {
+                ObjectProvider<RefreshAheadExecutor> executor, ObjectProvider<MethodReplay> replay,
+                ObjectProvider<CacheManager> primary, UsedCacheNames used) {
+            this.primary = primary;
+            this.used = used;
             this.properties = properties;
             this.executor = executor;
             this.replay = replay;
@@ -182,7 +254,19 @@ public class RefreshAheadAutoConfiguration {
         @Override
         public void afterSingletonsInstantiated() {
             properties.getObject().validate();
-            for (String name : properties.getObject().getCaches().keySet()) {
+            Set<String> names = properties.getObject().getCaches().keySet();
+            // asked before the lookups below, which make a manager create whatever it is asked for
+            Set<String> declared = managers.values()
+                .stream()
+                .flatMap(manager -> manager.getCacheNames().stream())
+                .collect(Collectors.toSet());
+            for (String name : names) {
+                if (!declared.contains(name) && !used.contains(name)) {
+                    log.warn("No cache annotation or declared cache uses '{}', configured under refresh-ahead.caches."
+                            + " Check the spelling; in YAML a name with characters such as ':' needs brackets,"
+                            + " \"[a:b]\". A cache used only from code can be listed in spring.cache.cache-names.",
+                            name);
+                }
                 boolean found = managers.values().stream().anyMatch(manager -> manager.getCache(name) != null);
                 if (!found) {
                     throw new IllegalStateException(
@@ -193,17 +277,35 @@ public class RefreshAheadAutoConfiguration {
 
         /** What the data structure operations need for one configured cache. */
         CacheContext context(String name) {
-            for (RedisCacheManager manager : managers.values()) {
-                Cache cache = manager.getCache(name);
-                if (cache instanceof TransactionAwareCacheDecorator decorator) {
-                    cache = decorator.getTargetCache();
+            // the primary manager, which @Cacheable and @CacheEvict use too, and otherwise the only one
+            CacheManager preferred = primary.getIfUnique();
+            RefreshAheadCache cache = managers.values().stream().anyMatch(manager -> manager == preferred)
+                    ? refreshAhead(preferred, name) : null;
+            if (cache == null) {
+                List<RefreshAheadCache> found = managers.values()
+                    .stream()
+                    .map(manager -> refreshAhead(manager, name))
+                    .filter(Objects::nonNull)
+                    .toList();
+                if (found.size() > 1) {
+                    throw new IllegalStateException("Several RedisCacheManager beans provide the cache '" + name
+                            + "'. Mark the one to use with @Primary");
                 }
-                if (cache instanceof RefreshAheadCache refreshAhead) {
-                    return refreshAhead.context();
-                }
+                cache = found.isEmpty() ? null : found.get(0);
             }
-            throw new IllegalStateException(
-                    "Not a refresh-ahead cache. Add refresh-ahead.caches." + name + " to the configuration");
+            if (cache == null) {
+                throw new IllegalStateException(
+                        "Not a refresh-ahead cache. Add refresh-ahead.caches." + name + " to the configuration");
+            }
+            return cache.context();
+        }
+
+        private static RefreshAheadCache refreshAhead(CacheManager manager, String name) {
+            Cache cache = manager.getCache(name);
+            if (cache instanceof TransactionAwareCacheDecorator decorator) {
+                cache = decorator.getTargetCache();
+            }
+            return cache instanceof RefreshAheadCache refreshAhead ? refreshAhead : null;
         }
 
         private Cache replace(Cache cache) {

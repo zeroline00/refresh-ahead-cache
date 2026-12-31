@@ -5,6 +5,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 import org.springframework.data.redis.cache.RedisCacheWriter;
+import org.springframework.data.redis.connection.ClusterSlotHashUtil;
 import org.springframework.data.redis.connection.ReturnType;
 
 /**
@@ -20,6 +21,28 @@ import org.springframework.data.redis.connection.ReturnType;
  * @since 0.1.0
  */
 public final class RedisScripts {
+
+    /*
+     * Lua can unpack only a few thousand arguments into one call, so long argument lists are sent in batches
+     * and the replies, lists or counts, are put together. Stops at the first error reply.
+     */
+    private static final String IN_BATCHES = """
+            local function batched(run, command, key, from)
+              if #ARGV - from < 1000 then return run(command, key, unpack(ARGV, from)) end
+              local total
+              for i = from, #ARGV, 1000 do
+                local part = run(command, key, unpack(ARGV, i, math.min(i + 999, #ARGV)))
+                if type(part) == 'table' then
+                  if part.err then return part end
+                  total = total or {}
+                  for _, item in ipairs(part) do total[#total + 1] = item end
+                else
+                  total = (total or 0) + part
+                end
+              end
+              return total
+            end
+            """;
 
     /*
      * ARGV: token, lease ms, PTTL above which the value is fresh, expire-after ms, lock if missing (0/1).
@@ -53,6 +76,13 @@ public final class RedisScripts {
             return 0
             """);
 
+    /* ARGV: token. Removes the value only if the caller still holds the lock. */
+    private static final byte[] DROP = script("""
+            if redis.call('GET', KEYS[2]) ~= ARGV[1] then return 0 end
+            redis.call('DEL', KEYS[2])
+            return redis.call('DEL', KEYS[1])
+            """);
+
     /* ARGV: value, expire-after ms. Also takes the lock away so a running load cannot overwrite this. */
     private static final byte[] PUT = script("""
             redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
@@ -76,7 +106,7 @@ public final class RedisScripts {
             """);
 
     /* ARGV: token, lease ms, fresh above, expire-after ms, read command, its arguments. */
-    private static final byte[] READ_STRUCTURE = script("""
+    private static final byte[] READ_STRUCTURE = script(IN_BATCHES + """
             local flag = redis.call('GET', KEYS[3])
             local present = flag == '0' or (flag == '1' and redis.call('EXISTS', KEYS[1]) == 1)
             local state
@@ -89,30 +119,40 @@ public final class RedisScripts {
               if not present then return {locked and 3 or 4} end
               state = locked and 1 or 2
             end
-            return {state, redis.call(ARGV[5], KEYS[1], unpack(ARGV, 6))}
+            return {state, batched(redis.call, ARGV[5], KEYS[1], 6)}
             """);
 
     /*
      * ARGV: token, expire-after ms, write command, number of elements arguments n, those n arguments, read
-     * command, its arguments. Stores and reads if the caller holds the lock. Otherwise reads from a throwaway
-     * copy (KEYS[4]), so the answer is worked out by Redis either way. Returns {stored, result}.
+     * command, its arguments. The entry is built on a temporary key (KEYS[4]) and the read is answered from
+     * it, so a failure never leaves half an entry. It then takes the place of the entry if the caller holds
+     * the lock. Returns {stored, result}.
      */
-    private static final byte[] STORE_STRUCTURE = script("""
+    private static final byte[] STORE_STRUCTURE = script(IN_BATCHES + """
             local owner = redis.call('GET', KEYS[2]) == ARGV[1]
-            local target = owner and KEYS[1] or KEYS[4]
-            redis.call('DEL', target)
+            local temporary = KEYS[4]
+            redis.call('DEL', temporary)
             local n = tonumber(ARGV[4])
             local last = 4 + n
             for i = 5, last, 1000 do
-              redis.call(ARGV[3], target, unpack(ARGV, i, math.min(i + 999, last)))
+              local written = redis.pcall(ARGV[3], temporary, unpack(ARGV, i, math.min(i + 999, last)))
+              if type(written) == 'table' and written.err then
+                redis.call('DEL', temporary)
+                return written
+              end
+              if i == 5 then redis.call('PEXPIRE', temporary, ARGV[2]) end
             end
-            local result = redis.call(ARGV[last + 1], target, unpack(ARGV, last + 2))
+            local result = batched(redis.pcall, ARGV[last + 1], temporary, last + 2)
+            if type(result) == 'table' and result.err then
+              redis.call('DEL', temporary)
+              return result
+            end
             if owner then
-              if n > 0 then redis.call('PEXPIRE', target, ARGV[2]) end
+              if n > 0 then redis.call('RENAME', temporary, KEYS[1]) else redis.call('DEL', KEYS[1]) end
               redis.call('SET', KEYS[3], n > 0 and '1' or '0', 'PX', ARGV[2])
               redis.call('DEL', KEYS[2])
             else
-              redis.call('DEL', target)
+              redis.call('DEL', temporary)
             end
             return {owner and 1 or 0, result}
             """);
@@ -121,13 +161,13 @@ public final class RedisScripts {
      * ARGV: write command, its arguments. Changes only an entry that is cached, keeps its expiry, and takes
      * the lock away so that a load which started earlier is discarded. Returns {applied, result}.
      */
-    private static final byte[] CHANGE_STRUCTURE = script("""
+    private static final byte[] CHANGE_STRUCTURE = script(IN_BATCHES + """
             redis.call('DEL', KEYS[2])
             local flag = redis.call('GET', KEYS[3])
             if not flag or (flag == '1' and redis.call('EXISTS', KEYS[1]) == 0) then return {0} end
             local left = redis.call('PTTL', KEYS[3])
             if left <= 0 then return {0} end
-            local result = redis.call(ARGV[1], KEYS[1], unpack(ARGV, 2))
+            local result = batched(redis.call, ARGV[1], KEYS[1], 2)
             local exists = redis.call('EXISTS', KEYS[1])
             if exists == 1 then redis.call('PEXPIRE', KEYS[1], left) end
             redis.call('SET', KEYS[3], exists == 1 and '1' or '0', 'PX', left)
@@ -225,6 +265,17 @@ public final class RedisScripts {
      */
     public void release(byte[] key, String token) {
         eval(RELEASE, ReturnType.INTEGER, keys(key), bytes(token));
+    }
+
+    /**
+     * Deletes the value if the token still holds the lock, and releases it.
+     * @param key the value key
+     * @param token the lock token
+     * @return {@code true} if a value was deleted
+     */
+    public boolean drop(byte[] key, String token) {
+        Long dropped = eval(DROP, ReturnType.INTEGER, keys(key), bytes(token));
+        return dropped == 1;
     }
 
     /**
@@ -344,15 +395,43 @@ public final class RedisScripts {
     }
 
     /**
-     * {@code {value-key}:suffix} hashes to the same cluster slot as the value key. A key that already has a
-     * hash tag keeps it, so only the suffix is added.
+     * A key in the same cluster slot as the value key. It starts with a hash tag of its own, so it cannot be
+     * the value key of an entry: those start with the cache's prefix. Without a hash tag in the value key that
+     * is {@code {value-key}:suffix}. Otherwise the whole value key follows a tag that hashes like it: its own
+     * tag, or a number where it has none but contains a brace that would cut a tag short.
      */
     private static byte[] suffixed(byte[] key, String suffix) {
         String text = new String(key, StandardCharsets.ISO_8859_1);
         int open = text.indexOf('{');
-        boolean tagged = open >= 0 && text.indexOf('}', open + 1) > open + 1;
-        String result = tagged ? text + suffix : "{" + text + "}" + suffix;
+        int close = open < 0 ? -1 : text.indexOf('}', open + 1);
+        String result;
+        if (close > open + 1) {
+            result = text.substring(open, close + 1) + text + suffix;
+        }
+        else if (text.indexOf('}') < 0) {
+            result = "{" + text + "}" + suffix;
+        }
+        else {
+            result = "{" + SlotTags.BY_SLOT[ClusterSlotHashUtil.calculateSlot(key)] + "}" + text + suffix;
+        }
         return result.getBytes(StandardCharsets.ISO_8859_1);
+    }
+
+    /** A short tag for every cluster slot, worked out the first time a key needs one. */
+    private static final class SlotTags {
+
+        static final String[] BY_SLOT = new String[ClusterSlotHashUtil.SLOT_COUNT];
+
+        static {
+            for (int number = 0, found = 0; found < BY_SLOT.length; number++) {
+                String tag = Integer.toString(number);
+                int slot = ClusterSlotHashUtil.calculateSlot(tag.getBytes(StandardCharsets.ISO_8859_1));
+                if (BY_SLOT[slot] == null) {
+                    BY_SLOT[slot] = tag;
+                    found++;
+                }
+            }
+        }
     }
 
     private static Read toRead(List<Object> reply) {

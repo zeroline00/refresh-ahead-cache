@@ -8,6 +8,8 @@ import java.util.function.Supplier;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.data.redis.cache.CacheStatistics;
+import org.springframework.data.redis.cache.CacheStatisticsCollector;
 
 import io.github.zeroline00.refreshahead.aop.MethodReplay;
 import io.github.zeroline00.refreshahead.core.RefreshAheadExecutor;
@@ -92,6 +94,10 @@ public final class RefreshEngine {
         void release(String token);
     }
 
+    private final String cacheName;
+
+    private final CacheStatisticsCollector statistics = CacheStatisticsCollector.create();
+
     private final RefreshAheadExecutor executor;
 
     private final MethodReplay replay;
@@ -101,11 +107,13 @@ public final class RefreshEngine {
     /**
      * Creates the engine of one cache.
      *
+     * @param cacheName the name of the cache
      * @param executor runs background refreshes
      * @param replay repeats cached method calls
      * @param waitNanos how long to wait for someone else's load
      */
-    public RefreshEngine(RefreshAheadExecutor executor, MethodReplay replay, long waitNanos) {
+    public RefreshEngine(String cacheName, RefreshAheadExecutor executor, MethodReplay replay, long waitNanos) {
+        this.cacheName = cacheName;
         this.executor = executor;
         this.replay = replay;
         this.waitNanos = waitNanos;
@@ -134,8 +142,13 @@ public final class RefreshEngine {
         }
         String token = UUID.randomUUID().toString();
         long started = System.nanoTime();
+        boolean counted = false;
         while (true) {
             RedisScripts.Read read = entry.read(token);
+            if (!counted) {
+                countGet(read.state().hasValue());
+                counted = true;
+            }
             switch (read.state()) {
                 case FRESH, STALE:
                     return entry.decode(read.value());
@@ -152,6 +165,38 @@ public final class RefreshEngine {
                     }
             }
         }
+    }
+
+    /**
+     * Counts one read of the cache.
+     * @param hit whether there was a value to return
+     */
+    public void countGet(boolean hit) {
+        statistics.incGets(cacheName);
+        if (hit) {
+            statistics.incHits(cacheName);
+        }
+        else {
+            statistics.incMisses(cacheName);
+        }
+    }
+
+    /** Counts one stored entry. */
+    public void countPut() {
+        statistics.incPuts(cacheName);
+    }
+
+    /** Counts one removed entry. */
+    public void countDelete() {
+        statistics.incDeletesBy(cacheName, 1);
+    }
+
+    /**
+     * Returns the counts so far.
+     * @return the statistics of the cache
+     */
+    public CacheStatistics statistics() {
+        return statistics.getCacheStatistics(cacheName);
     }
 
     private <L, R> void refresh(Entry<L, R> entry, String token, Supplier<L> loader, Object origin) {
@@ -178,15 +223,14 @@ public final class RefreshEngine {
     }
 
     private <L, R> R loadAndStore(Entry<L, R> entry, String token, Supplier<L> loader) {
-        L loaded;
         try {
-            loaded = loader.get();
+            return entry.store(token, loader.get());
         }
         catch (Throwable ex) {
+            // nothing was stored, so the next caller does not have to wait for the lease to end
             entry.release(token);
             throw ex;
         }
-        return entry.store(token, loaded);
     }
 
     private static boolean pause() {

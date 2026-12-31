@@ -83,7 +83,10 @@ public final class StructureEntry<L, R> implements RefreshEngine.Entry<L, R> {
     @Override
     public R store(String token, L loaded) {
         RedisScripts.Result result = write(token, loaded);
-        if (!result.applied()) {
+        if (result.applied()) {
+            context.engine().countPut();
+        }
+        else {
             log.warn("Discarded a load for cache '{}': the entry was changed, or the load outlived lock-lease",
                     context.cacheName());
         }
