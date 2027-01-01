@@ -13,7 +13,13 @@ import io.github.zeroline00.refreshahead.support.CacheContext;
 import io.github.zeroline00.refreshahead.support.RedisScripts;
 import io.github.zeroline00.refreshahead.support.StructureEntry;
 
-/** What the operations on one cache have in common. */
+/**
+ * What the operations on one data structure cache have in common.
+ *
+ *
+ * @author zeroline00
+ * @since 0.1.0
+ */
 abstract class StructureOperations {
 
     final CacheContext context;

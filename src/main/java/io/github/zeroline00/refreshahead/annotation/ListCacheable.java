@@ -7,17 +7,48 @@ import java.lang.annotation.RetentionPolicy;
 import java.lang.annotation.Target;
 
 /**
- * Caches the result as a Redis list, refreshed ahead of expiry. The method must return a {@code List<T>}.
- * Evict with Spring's {@code @CacheEvict}.
+ * Caches the result of a method as a Redis list, refreshed ahead of expiry.
+ *
+ * <p>The method must be declared to return {@code List<T>}:
+ *
+ * <pre class="code">
+ * &#064;ListCacheable(cacheNames = "example", key = "#p0")
+ * public List&lt;Order&gt; recentOrders(long userId) {
+ *     // load the whole list
+ * }</pre>
+ *
+ * <p>Elements keep their order. A {@code null} result is cached as an empty list.
+ *
+ * <p>A call always returns the whole list. To read part of it, use
+ * {@link io.github.zeroline00.refreshahead.core.RefreshAheadTemplate}.
+ *
+ * <p>A background refresh calls the method again through its proxy, with the same
+ * arguments, on another thread. Thread-bound state such as a security context or the
+ * logging MDC is not carried over.
+ *
+ * <p>Evict with Spring's {@code @CacheEvict}. Use one cache name for one structure only.
+ *
+ * @author zeroline00
+ * @since 0.1.0
  */
 @Documented
 @Target(ElementType.METHOD)
 @Retention(RetentionPolicy.RUNTIME)
 public @interface ListCacheable {
 
-    /** A cache configured under {@code refresh-ahead.caches}. */
+    /**
+     * The cache to use. It has to be configured under {@code refresh-ahead.caches}.
+     * @return the cache name
+     */
     String cacheNames();
 
-    /** SpEL over the arguments, for example {@code #id}. Empty means the key {@code @Cacheable} would use. */
+    /**
+     * SpEL expression over the method arguments that gives the cache key, for example
+     * {@code #id} or {@code #p0}. The root object is the target bean, so the
+     * {@code #root.methodName} style properties of {@code @Cacheable} are not available.
+     * <p>Empty means the key that Spring's {@code SimpleKeyGenerator} makes from the
+     * arguments. A custom {@code KeyGenerator} is not consulted.
+     * @return the key expression
+     */
     String key() default "";
 }

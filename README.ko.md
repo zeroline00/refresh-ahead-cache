@@ -86,6 +86,7 @@ public void changed(String id) { }
   있으면 그것을 씁니다.
 - 인덱스와 범위는 Redis와 같습니다. 끝을 포함하고 `-1`은 마지막입니다.
 - `@EnableCaching`이 필요하고, 캐시 이름을 `refresh-ahead.caches`에 적어야 합니다.
+- Hash로 저장하는 메서드는 `Map<String, V>`를 돌려줘야 합니다.
 
 ## 설치
 
@@ -126,7 +127,11 @@ Spring Boot 4.1·4.2, Java 17 이상, `spring.cache.type=redis`. Redis 8 단일 
 - `CompletableFuture`, `Mono`, `Flux`를 돌려주는 메서드는 지원하지 않으며 예외가 납니다.
 - 갱신은 읽을 때 일어납니다. 아무도 읽지 않는 값은 그냥 만료됩니다.
 - 조회가 정확히 한 번이라는 보장은 없습니다. `wait-timeout`이나 `lock-lease`가 지나면 다른 요청도 조회합니다.
-- 이 캐시들은 Spring Data Redis 캐시 통계에 잡히지 않습니다.
+- 통계는 `RedisCache.getStatistics()`(Micrometer 캐시 지표가 읽는 값)로 볼 수 있습니다. `enable-statistics`
+  설정과 관계없이 세며, `clear()`로 지운 건수는 세지 않습니다.
+- `refresh-ahead.caches`의 이름을 쓰는 애너테이션도 선언된 캐시도 없으면 기동할 때 경고를 남깁니다. 오타인지
+  확인하세요. `:` 같은 문자가 든 이름은 YAML에서 `"[a:b]"`처럼 대괄호로 감싸야 합니다.
+- `RedisCacheManager`가 여러 개면 템플릿과 자료구조 애너테이션은 `@Primary` 매니저를 씁니다.
 - 값을 고치면 진행 중인 갱신 결과는 버려집니다. 계속 고치는 키는 갱신되지 않으므로, 실시간 카운터 저장소로 쓰지
   마세요.
 - 템플릿의 loader는 적은 그대로 실행됩니다. 백그라운드에서도 트랜잭션이 필요하면 loader 안에서 여세요.

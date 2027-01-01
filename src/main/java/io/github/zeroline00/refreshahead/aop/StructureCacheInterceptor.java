@@ -14,6 +14,7 @@ import org.aopalliance.intercept.MethodInvocation;
 import org.springframework.aop.support.AopUtils;
 import org.springframework.cache.interceptor.SimpleKeyGenerator;
 import org.springframework.context.expression.MethodBasedEvaluationContext;
+import org.springframework.core.GenericTypeResolver;
 import org.springframework.core.DefaultParameterNameDiscoverer;
 import org.springframework.core.ParameterNameDiscoverer;
 import org.springframework.core.ParameterizedTypeReference;
@@ -27,7 +28,15 @@ import io.github.zeroline00.refreshahead.annotation.ZSetCacheable;
 import io.github.zeroline00.refreshahead.core.RefreshAheadTemplate;
 import io.github.zeroline00.refreshahead.core.Scored;
 
-/** Serves {@code @HashCacheable} and its siblings: a whole-structure read with the method as the loader. */
+/**
+ * Serves {@code @HashCacheable}, {@code @ListCacheable}, {@code @SetCacheable} and
+ * {@code @ZSetCacheable}: reads the whole structure, using the annotated method as the
+ * loader. The element type comes from the method's declared return type.
+ *
+ *
+ * @author zeroline00
+ * @since 0.1.0
+ */
 public final class StructureCacheInterceptor implements MethodInterceptor {
 
     /** The annotations this interceptor handles. */
@@ -40,13 +49,30 @@ public final class StructureCacheInterceptor implements MethodInterceptor {
 
     private final SpelExpressionParser parser = new SpelExpressionParser();
 
+    /**
+     * Creates the interceptor.
+     *
+     * @param template supplies the template on first use, so that creating the advisor does
+     * not instantiate the template early
+     */
     public StructureCacheInterceptor(Supplier<RefreshAheadTemplate> template) {
         this.template = template;
     }
 
+    /**
+     * Returns the cached structure for this call, invoking the method only when it has to be
+     * loaded.
+     *
+     * @param invocation the annotated method invocation
+     * @return the structure in the shape the method declares
+     * @throws IllegalStateException if the return type does not fit the annotation
+     * @throws IllegalArgumentException if the key expression evaluates to {@code null}
+     * @throws Throwable whatever the method throws
+     */
     @Override
     public Object invoke(MethodInvocation invocation) throws Throwable {
-        Method method = AopUtils.getMostSpecificMethod(invocation.getMethod(), invocation.getThis().getClass());
+        Class<?> targetClass = invocation.getThis().getClass();
+        Method method = AopUtils.getMostSpecificMethod(invocation.getMethod(), targetClass);
         MethodLoader<Object> loader = () -> {
             try {
                 return invocation.proceed();
@@ -59,24 +85,24 @@ public final class StructureCacheInterceptor implements MethodInterceptor {
         if (hash != null) {
             Object key = key(hash.key(), method, invocation);
             return template.get().opsForHash(hash.cacheNames())
-                .entries(key, elementType(method, Map.class, 1), typed(loader));
+                .entries(key, valueType(method, targetClass), typed(loader));
         }
         ListCacheable list = AnnotatedElementUtils.findMergedAnnotation(method, ListCacheable.class);
         if (list != null) {
             Object key = key(list.key(), method, invocation);
             return template.get().opsForList(list.cacheNames())
-                .range(key, 0, -1, elementType(method, List.class, 0), typed(loader));
+                .range(key, 0, -1, elementType(method, targetClass, List.class), typed(loader));
         }
         SetCacheable set = AnnotatedElementUtils.findMergedAnnotation(method, SetCacheable.class);
         if (set != null) {
             Object key = key(set.key(), method, invocation);
             return template.get().opsForSet(set.cacheNames())
-                .members(key, elementType(method, Set.class, 0), typed(loader));
+                .members(key, elementType(method, targetClass, Set.class), typed(loader));
         }
         ZSetCacheable zset = AnnotatedElementUtils.findMergedAnnotation(method, ZSetCacheable.class);
         Object key = key(zset.key(), method, invocation);
         return template.get().opsForZSet(zset.cacheNames())
-            .range(key, 0, -1, scoredType(method), typed(loader));
+            .range(key, 0, -1, scoredType(method, targetClass), typed(loader));
     }
 
     private Object key(String expression, Method method, MethodInvocation invocation) {
@@ -92,17 +118,32 @@ public final class StructureCacheInterceptor implements MethodInterceptor {
         return key;
     }
 
-    private static ParameterizedTypeReference<Object> elementType(Method method, Class<?> expected, int argument) {
-        if (method.getReturnType() == expected
-                && method.getGenericReturnType() instanceof ParameterizedType type) {
-            return ParameterizedTypeReference.forType(type.getActualTypeArguments()[argument]);
+    /** The type arguments of the declared return type, with those of a generic superclass filled in. */
+    private static Type[] typeArguments(Method method, Class<?> targetClass, Class<?> expected) {
+        if (method.getReturnType() == expected && GenericTypeResolver
+            .resolveType(method.getGenericReturnType(), targetClass) instanceof ParameterizedType type) {
+            return type.getActualTypeArguments();
         }
         throw new IllegalStateException(
                 "This annotation needs a return type of " + expected.getSimpleName() + "<...>: " + method);
     }
 
-    private static ParameterizedTypeReference<Object> scoredType(Method method) {
-        Type element = elementType(method, List.class, 0).getType();
+    private static ParameterizedTypeReference<Object> elementType(Method method, Class<?> targetClass,
+            Class<?> expected) {
+        return ParameterizedTypeReference.forType(typeArguments(method, targetClass, expected)[0]);
+    }
+
+    private static ParameterizedTypeReference<Object> valueType(Method method, Class<?> targetClass) {
+        Type[] arguments = typeArguments(method, targetClass, Map.class);
+        if (arguments[0] != String.class) {
+            // hash fields are strings, so that is what would come back
+            throw new IllegalStateException("@HashCacheable needs a return type of Map<String, ...>: " + method);
+        }
+        return ParameterizedTypeReference.forType(arguments[1]);
+    }
+
+    private static ParameterizedTypeReference<Object> scoredType(Method method, Class<?> targetClass) {
+        Type element = typeArguments(method, targetClass, List.class)[0];
         if (element instanceof ParameterizedType scored && scored.getRawType() == Scored.class) {
             return ParameterizedTypeReference.forType(scored.getActualTypeArguments()[0]);
         }

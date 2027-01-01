@@ -87,6 +87,7 @@ public void changed(String id) { }
   `JsonMapper` bean is used if you have one.
 - Indexes and ranges work as in Redis: the end is inclusive, `-1` is the last one.
 - `@EnableCaching` is needed, and the name must be listed under `refresh-ahead.caches`.
+- A method cached as a hash has to return `Map<String, V>`.
 
 ## Install
 
@@ -128,7 +129,12 @@ Spring Boot 4.1 and 4.2, Java 17+, with `spring.cache.type=redis`. Tested agains
 - Methods returning `CompletableFuture`, `Mono` or `Flux` are not supported and throw.
 - Refresh happens on reads. An entry nobody reads simply expires.
 - Loading exactly once is not guaranteed: after `wait-timeout` or `lock-lease` another caller loads too.
-- These caches do not show up in Spring Data Redis cache statistics.
+- Statistics are available from `RedisCache.getStatistics()`, which is what Micrometer's cache metrics read.
+  They are counted whether or not `enable-statistics` is set; removals by `clear()` are not counted.
+- A name under `refresh-ahead.caches` that no annotation and no declared cache uses is logged as a warning at
+  startup. Check the spelling; in YAML a name with characters such as `:` needs brackets, `"[a:b]"`.
+- With several `RedisCacheManager` beans, the template and the data structure annotations use the `@Primary`
+  one.
 - A change to an entry discards any refresh that is running. A key that is changed all the time will not be
   refreshed; this is a cache, not the place to keep live counters.
 - A template loader runs as you wrote it. If it needs a transaction in the background, open one inside it.
